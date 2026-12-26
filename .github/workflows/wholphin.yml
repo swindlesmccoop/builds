@@ -1,0 +1,150 @@
+name: Build Wholphin
+
+# Upstream Wholphin plus PR 2234 (ASS fonts when transcoding) as an arm64 debug APK.
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Upstream base (release is the latest v* tag)
+        type: choice
+        options: [main, release]
+        default: main
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: damontecres/Wholphin
+  PR: "2234"
+  # Reviewed commit. It is a stranger's code: read the new diff before changing this.
+  PR_COMMIT: 4a457c963047abcdaead4f63a08e41826f4ce93f
+
+jobs:
+  # Runs third-party code, so it gets no write permission; publishing is a separate job.
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: src
+    outputs:
+      apk: ${{ steps.apk.outputs.name }}
+      tag: ${{ steps.apk.outputs.tag }}
+      notes: ${{ steps.apk.outputs.notes }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: main
+          path: src
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: merge
+        env:
+          BASE: ${{ inputs.base }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ $BASE == release ]]; then
+            tag=$(git tag --list 'v*' --sort=-v:refname | sed -n 1p)
+            [[ -n $tag ]]
+            git checkout -q --detach "$tag"
+          fi
+          echo "base=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+
+          merged=$(gh api "repos/$UPSTREAM/pulls/$PR" \
+            --jq 'if .merged then .merge_commit_sha else "" end')
+          if [[ -n $merged ]] && git merge-base --is-ancestor "$merged" HEAD; then
+            echo "::notice::PR $PR is already in the base; not merging it"
+            exit 0
+          fi
+          git fetch -q origin "$PR_COMMIT"
+          git -c user.name=ci -c user.email=ci@localhost \
+            merge -q --no-ff --no-commit "$PR_COMMIT"
+          echo "suffix=-pr$PR" >>"$GITHUB_OUTPUT"
+
+      # The native libraries (ffmpeg, AV1, MPV) are on GitHub Packages. They are downloaded
+      # here so the token never reaches gradle. Without them the build silently omits them.
+      - name: Download native libraries
+        env:
+          EXTENSIONS_TOKEN: ${{ secrets.EXTENSIONS_TOKEN }}
+        run: |
+          [[ -n $EXTENSIONS_TOKEN ]] || { echo "::error::EXTENSIONS_TOKEN secret is not set"; exit 1; }
+          version=$(sed -n 's/^wholphin-extensions = "\(.*\)"/\1/p' gradle/libs.versions.toml)
+          [[ -n $version ]]
+          maven=https://maven.pkg.github.com/damontecres/wholphin-extensions/com/github/damontecres/wholphin
+          mkdir -p app/libs
+          fetch() { # <maven path> <artifact> <file name the gradle build looks for>
+            printf 'user = "x:%s"\n' "$EXTENSIONS_TOKEN" |
+              curl -sSfL --retry 3 -K - -o "app/libs/$3" "$maven/$1/$2/$version/$2-$version.aar"
+          }
+          fetch media3 decoder-ffmpeg lib-decoder-ffmpeg-release.aar
+          fetch media3 decoder-av1 lib-decoder-av1-release.aar
+          fetch mpv wholphin-mpv wholphin-mpv-release.aar
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools build-tools;36.0.0 ndk;29.0.14206865
+
+      # A fixed key, so each build installs over the previous one.
+      - name: Restore debug keystore
+        env:
+          DEBUG_KEYSTORE: ${{ secrets.DEBUG_KEYSTORE }}
+        run: |
+          [[ -n $DEBUG_KEYSTORE ]] || { echo "::error::DEBUG_KEYSTORE secret is not set"; exit 1; }
+          mkdir -p "$HOME/.android"
+          base64 -d <<<"$DEBUG_KEYSTORE" >"$HOME/.android/debug.keystore"
+
+      - name: Build
+        run: |
+          export ANDROID_USER_HOME="$HOME/.android"
+          ./gradlew assembleDefaultDebug --no-daemon -Dorg.gradle.jvmargs=-Xmx6g
+
+      - id: apk
+        env:
+          SUFFIX: ${{ steps.merge.outputs.suffix }}
+          BASE_SHA: ${{ steps.merge.outputs.base }}
+        run: |
+          version=$(git describe --tags --long --match='v*')
+          name="Wholphin-$version$SUFFIX-arm64.apk"
+          mkdir -p ../out
+          cp app/build/outputs/apk/default/debug/*arm64-v8a.apk "../out/$name"
+          notes="Upstream $UPSTREAM@$BASE_SHA"
+          [[ -z $SUFFIX ]] || notes+=" with PR $PR at $PR_COMMIT"
+          {
+            echo "name=$name"
+            echo "tag=wholphin-$version"
+            echo "notes=$notes"
+          } >>"$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: apk
+          path: out/*.apk
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: apk
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK: ${{ needs.build.outputs.apk }}
+          TAG: ${{ needs.build.outputs.tag }}
+          NOTES: ${{ needs.build.outputs.notes }}
+        run: |
+          gh release upload "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" --clobber 2>/dev/null \
+            || gh release create "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" --notes "$NOTES"
